@@ -119,6 +119,9 @@ textarea { border-radius: 12px !important; }
 .footer {
   text-align: center; opacity: .55; font-size: .8rem; margin-top: 2.5rem;
 }
+/* Hide the top toolbar (Fork, GitHub, menu) */
+[data-testid="stToolbar"] { display: none !important; }
+[data-testid="stDecoration"] { display: none !important; }
 
 @media (prefers-reduced-motion: reduce) {
   * { animation: none !important; transition: none !important; }
