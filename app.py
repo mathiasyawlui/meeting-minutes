@@ -2,7 +2,9 @@ import io
 import os
 import re
 import time
-from datetime import datetime
+import hmac
+import threading
+from datetime import datetime, timezone
 
 import streamlit as st
 from docx import Document
@@ -68,10 +70,19 @@ st.markdown("""
   transform: translateY(0) scale(.98);
 }
 .stButton > button[kind="primary"],
-button[data-testid="stBaseButton-primary"] {
+button[data-testid="stBaseButton-primary"],
+button[data-testid="stBaseButton-primaryFormSubmit"] {
   background: linear-gradient(120deg, #4f46e5, #7c3aed);
   border: none;
   color: #fff;
+}
+button[data-testid="stBaseButton-primaryFormSubmit"] {
+  border-radius: 12px;
+  transition: transform .15s ease, box-shadow .15s ease;
+}
+button[data-testid="stBaseButton-primaryFormSubmit"]:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 8px 22px rgba(124, 58, 237, .35);
 }
 
 /* Tabs */
@@ -124,6 +135,79 @@ textarea { border-radius: 12px !important; }
   </div>
 </div>
 """, unsafe_allow_html=True)
+# ---------- Access control and usage limits ----------
+def get_secret(name, default=None):
+    value = os.environ.get(name)
+    if value:
+        return value
+    try:
+        return st.secrets[name]
+    except Exception:
+        return default
+
+
+APP_PASSWORD = get_secret("APP_PASSWORD")
+DAILY_LIMIT = int(get_secret("DAILY_LIMIT", 30))
+SESSION_LIMIT = int(get_secret("SESSION_LIMIT", 10))
+
+if not APP_PASSWORD:
+    st.error("APP_PASSWORD is not set. Add it to your secrets and restart.")
+    st.stop()
+
+if not st.session_state.get("authed"):
+    with st.form("login"):
+        pw = st.text_input("Enter the access password", type="password")
+        entered = st.form_submit_button("Unlock", type="primary")
+    if entered:
+        if hmac.compare_digest(pw.encode(), str(APP_PASSWORD).encode()):
+            st.session_state.authed = True
+            st.rerun()
+        else:
+            time.sleep(1)  # slows down guessing
+            st.error("Wrong password. Please try again.")
+    st.stop()
+
+
+@st.cache_resource
+def usage_store():
+    """One shared counter for everyone using the app."""
+    return {"lock": threading.Lock(), "day": None, "count": 0}
+
+
+def today():
+    return datetime.now(timezone.utc).date().isoformat()
+
+
+def used_today():
+    store = usage_store()
+    with store["lock"]:
+        if store["day"] != today():
+            store["day"], store["count"] = today(), 0
+        return store["count"]
+
+
+def try_consume():
+    """Reserve one use. Returns (ok, message)."""
+    store = usage_store()
+    with store["lock"]:
+        if store["day"] != today():
+            store["day"], store["count"] = today(), 0
+        uses = st.session_state.get("session_uses", 0)
+        if uses >= SESSION_LIMIT:
+            return False, f"You've used your {SESSION_LIMIT} generations for this visit. Please come back later."
+        if store["count"] >= DAILY_LIMIT:
+            return False, "The daily limit has been reached. Please try again tomorrow."
+        store["count"] += 1
+        st.session_state.session_uses = uses + 1
+        return True, ""
+
+
+def refund():
+    """Give the use back if the request failed."""
+    store = usage_store()
+    with store["lock"]:
+        store["count"] = max(0, store["count"] - 1)
+        st.session_state.session_uses = max(0, st.session_state.get("session_uses", 1) - 1)
 
 # ---------- API key ----------
 api_key = os.environ.get("GEMINI_API_KEY")
@@ -155,7 +239,6 @@ or write "unclear". Never expand an acronym unless it was spoken in full."""
 
 # Primary model first, then a backup. Confirm the backup name in AI Studio.
 MODELS = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
-
 
 def generate(contents):
     last_error = None
@@ -201,7 +284,6 @@ def add_runs(paragraph, text):
             paragraph.add_run(part[2:-2]).bold = True
         else:
             paragraph.add_run(part)
-
 
 def markdown_to_docx(md, title="Meeting Minutes"):
     doc = Document()
@@ -285,12 +367,19 @@ def use_sample():
 
 
 def generate_minutes(contents, label):
+    ok, message = try_consume()
+    if not ok:
+        st.session_state.result = None
+        st.session_state.error = message
+        return
     with st.status(label, expanded=False) as status:
         result, error = run(contents)
         if result:
             status.update(label="Minutes ready", state="complete")
         else:
             status.update(label="Something went wrong", state="error")
+    if not result:
+        refund()
     st.session_state.result = result
     st.session_state.error = error
     if result:
@@ -298,6 +387,7 @@ def generate_minutes(contents, label):
 
 
 # ---------- Inputs ----------
+quota_slot = st.empty()
 meeting_title = st.text_input("Meeting title (optional)",
                               placeholder="e.g. Weekly team meeting")
 
@@ -355,5 +445,6 @@ if result:
 elif error:
     st.error(error)
 
+quota_slot.caption(f"Minutes left today: {max(0, DAILY_LIMIT - used_today())} of {DAILY_LIMIT}")
 st.markdown('<div class="footer">Made with Streamlit and Gemini</div>',
             unsafe_allow_html=True)
